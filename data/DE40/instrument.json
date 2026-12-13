@@ -1,0 +1,16 @@
+{
+  "symbol": "DE40",
+  "description": "Germany 40 Index",
+  "digits": 2,
+  "point": 0.01,
+  "tick_size": 0.01,
+  "typical_spread_raw": 50.0,
+  "source": "mt5",
+  "generated_at": "2026-10-19T20:56:39Z",
+  "broker": "IC Markets (EU) Ltd",
+  "server": "ICMarketsEU-Demo",
+  "live_spread_raw": 400,
+  "tick_value": 0.011210800000000002,
+  "contract_size": 1.0,
+  "currency_profit": "EUR"
+}

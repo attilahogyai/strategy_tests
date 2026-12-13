@@ -1,0 +1,16 @@
+{
+  "symbol": "US30",
+  "description": "US Wall Street 30 Index",
+  "digits": 2,
+  "point": 0.01,
+  "tick_size": 0.01,
+  "typical_spread_raw": 120.0,
+  "source": "mt5",
+  "generated_at": "2026-10-17T12:25:15Z",
+  "broker": "IC Markets (EU) Ltd",
+  "server": "ICMarketsEU-Demo",
+  "live_spread_raw": 70,
+  "tick_value": 0.01,
+  "contract_size": 1.0,
+  "currency_profit": "USD"
+}
