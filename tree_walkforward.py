@@ -3,8 +3,13 @@
 Each week a depth-limited regression tree is grown on the trailing `train_weeks`
 weeks and its leaves are traded during the following week. A bar that falls in
 an active leaf opens a position at the next bar's open and closes it `hold` bars
-later; only one position is open at a time and no position is held across a
-session break or a gap in the data.
+later. No position is held across a session break or a gap in the data.
+
+The base strategy is set by `side` and `every_bar`. With side "long" or "short"
+and every_bar on, it opens that trade on every bar and the tree only filters:
+leaves where the base trade lost over the training weeks are dropped. With side
+"best" each leaf trades whichever direction did better in training. With
+every_bar off only one position is open at a time.
 
 Leaf selection modes:
   insample    regrow weekly, trade leaves with positive in-sample expectancy
@@ -28,6 +33,7 @@ from sklearn.tree import DecisionTreeRegressor
 
 DATA_DIR = Path(__file__).resolve().parent / "data"
 MODES = ("insample", "validation", "purge")
+SIDES = {"long": 1, "short": -1, "best": 0}
 ATR_BARS = 14
 
 
@@ -43,6 +49,8 @@ class Config:
     extra_cost: float = 0.0
     tree_life: int = 4
     min_val_samples: int = 50
+    side: str = "best"
+    every_bar: bool = False
 
 
 @dataclass(frozen=True)
@@ -63,6 +71,9 @@ class Result:
     weeks: np.ndarray
     replays: list[tuple]
     importance: pd.Series
+    spacing: int
+    unfiltered_total: float
+    unfiltered_trades: int
 
 
 def load_bars(symbol: str, timeframe: str = "M5", data_dir: Path = DATA_DIR) -> pd.DataFrame:
@@ -170,6 +181,8 @@ def leaf_signals(model, ds: Dataset, fit_idx: np.ndarray, val_idx: np.ndarray | 
     long_edge, _ = leaf_means(leaf, ds.long[fit_idx], n_nodes)
     short_edge, _ = leaf_means(leaf, ds.short[fit_idx], n_nodes)
     side = np.where(long_edge >= short_edge, 1, -1)
+    if SIDES[cfg.side]:
+        side = np.full(n_nodes, SIDES[cfg.side])
     edge = np.where(side > 0, long_edge, short_edge)
 
     if val_idx is not None:
@@ -198,16 +211,19 @@ def grow(ds: Dataset, train_weeks: np.ndarray, cfg: Config):
     return model, leaf_signals(model, ds, fit_idx, val_idx, cfg)
 
 
-def simulate(leaf: np.ndarray, signal: np.ndarray, long: np.ndarray, short: np.ndarray, hold: int) -> list[tuple]:
-    """One position at a time. `leaf` is -1 on bars that cannot be traded."""
+def simulate(leaf: np.ndarray, signal: np.ndarray, long: np.ndarray, short: np.ndarray, spacing: int) -> list[tuple]:
+    """Trades as (bar, side, pnl), at least `spacing` bars apart. `leaf` is -1 on bars that cannot be traded."""
     side = np.where(leaf >= 0, signal[leaf], 0)
-    trades, free = [], 0
-    for i in np.flatnonzero(side):
-        if i < free:
-            continue
-        trades.append((i, side[i], long[i] if side[i] > 0 else short[i]))
-        free = i + hold
-    return trades
+    bars = np.flatnonzero(side)
+    if spacing > 1:
+        keep, free = [], 0
+        for i in bars.tolist():
+            if i >= free:
+                keep.append(i)
+                free = i + spacing
+        bars = np.array(keep, dtype=int)
+    pnl = np.where(side[bars] > 0, long[bars], short[bars])
+    return list(zip(bars.tolist(), side[bars].tolist(), pnl.tolist()))
 
 
 def purge_losers(signal: np.ndarray, traded_leaf: np.ndarray, pnl: np.ndarray) -> np.ndarray:
@@ -221,7 +237,11 @@ def walk_forward(ds: Dataset, cfg: Config) -> Result:
         raise ValueError(f"mode must be one of {MODES}")
     if cfg.mode == "validation" and not 0 < cfg.val_weeks < cfg.train_weeks:
         raise ValueError("val_weeks must be between 1 and train_weeks - 1")
+    if cfg.side not in SIDES:
+        raise ValueError(f"side must be one of {tuple(SIDES)}")
 
+    spacing = 1 if cfg.every_bar else cfg.hold
+    unfiltered = []
     weeks = np.unique(ds.week)
     rows, replays = [], []
     importance, trees = np.zeros(len(ds.features)), 0
@@ -244,7 +264,10 @@ def walk_forward(ds: Dataset, cfg: Config) -> Result:
         if ok.any():
             leaf[ok] = model.apply(ds.X[test[ok]])
         long, short = ds.long[test], ds.short[test]
-        trades = simulate(leaf, signal, long, short, cfg.hold)
+        trades = simulate(leaf, signal, long, short, spacing)
+        if SIDES[cfg.side]:
+            everything = np.full_like(signal, SIDES[cfg.side])
+            unfiltered += [pnl for _, _, pnl in simulate(leaf, everything, long, short, spacing)]
         leaf_nodes = np.flatnonzero(model.tree_.children_left == -1)
         replays.append((leaf, signal, leaf_nodes, long, short))
 
@@ -262,10 +285,13 @@ def walk_forward(ds: Dataset, cfg: Config) -> Result:
         weeks=weeks[cfg.train_weeks :],
         replays=replays,
         importance=pd.Series(importance / max(trees, 1), index=ds.features).sort_values(ascending=False),
+        spacing=spacing,
+        unfiltered_total=float(np.sum(unfiltered)),
+        unfiltered_trades=len(unfiltered),
     )
 
 
-def permutation_totals(result: Result, hold: int, runs: int = 200, seed: int = 0) -> np.ndarray:
+def permutation_totals(result: Result, runs: int = 200, seed: int = 0) -> np.ndarray:
     """Total PnL when each tree's long/short/flat decisions are shuffled across its leaves."""
     rng = np.random.default_rng(seed)
     totals = np.zeros(runs)
@@ -273,7 +299,7 @@ def permutation_totals(result: Result, hold: int, runs: int = 200, seed: int = 0
         for leaf, signal, leaf_nodes, long, short in result.replays:
             shuffled = np.zeros_like(signal)
             shuffled[leaf_nodes] = rng.permutation(signal[leaf_nodes])
-            totals[r] += sum(pnl for _, _, pnl in simulate(leaf, shuffled, long, short, hold))
+            totals[r] += sum(pnl for _, _, pnl in simulate(leaf, shuffled, long, short, result.spacing))
     return totals
 
 
@@ -283,7 +309,7 @@ def summarize(result: Result) -> dict:
     weekly = trades.groupby("week")["pnl"].sum().reindex(result.weeks, fill_value=0.0).to_numpy()
     equity = np.cumsum(pnl)
     wins, losses = pnl[pnl > 0].sum(), -pnl[pnl < 0].sum()
-    return {
+    stats = {
         "weeks": len(weekly),
         "trades": len(pnl),
         "long_share": float((trades["side"] > 0).mean()) if len(pnl) else np.nan,
@@ -295,6 +321,10 @@ def summarize(result: Result) -> dict:
         "weeks_up": float((weekly > 0).mean()) if len(weekly) else np.nan,
         "weekly_sharpe": weekly.mean() / weekly.std(ddof=1) * np.sqrt(52) if weekly.std(ddof=1) > 0 else np.nan,
     }
+    if result.unfiltered_trades:
+        stats["unfiltered_trades"] = result.unfiltered_trades
+        stats["unfiltered_avg_pts"] = result.unfiltered_total / result.unfiltered_trades
+    return stats
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -307,6 +337,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--depth", type=int, default=Config.depth)
     p.add_argument("--min-leaf", type=int, default=Config.min_leaf, help="minimum training bars per leaf")
     p.add_argument("--hold", type=int, default=Config.hold, help="bars a position is held")
+    p.add_argument("--side", default=Config.side, choices=tuple(SIDES), help="base trade; best = better side per leaf")
+    p.add_argument("--every-bar", action="store_true", help="open a trade on every signal bar, positions overlap")
     p.add_argument("--min-edge", type=float, default=Config.min_edge, help="required leaf expectancy, points")
     p.add_argument("--extra-cost", type=float, default=Config.extra_cost, help="extra cost per trade, points")
     p.add_argument("--tree-life", type=int, default=Config.tree_life, help="purge mode: weeks before regrowing")
@@ -324,12 +356,12 @@ def main(argv: list[str] | None = None) -> None:
         cfg = Config(
             mode=mode, train_weeks=args.train_weeks, val_weeks=args.val_weeks, depth=args.depth,
             min_leaf=args.min_leaf, hold=args.hold, min_edge=args.min_edge, extra_cost=args.extra_cost,
-            tree_life=args.tree_life,
+            tree_life=args.tree_life, side=args.side, every_bar=args.every_bar,
         )
         result = walk_forward(prepare(bars, point, cfg), cfg)
         stats = summarize(result)
         if args.permutations:
-            totals = permutation_totals(result, cfg.hold, args.permutations)
+            totals = permutation_totals(result, args.permutations)
             stats["shuffled_mean_pts"] = totals.mean()
             stats["p_value"] = (1 + (totals >= stats["total_pts"]).sum()) / (1 + len(totals))
         table[mode] = stats

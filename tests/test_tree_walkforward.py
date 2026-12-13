@@ -60,8 +60,8 @@ def test_simulate_holds_one_position_and_skips_untradeable_bars():
     signal = np.array([0, 1, -1])
     long = np.arange(7, dtype=float)
     short = -long
-    trades = tw.simulate(leaf, signal, long, short, hold=3)
-    assert trades == [(0, 1, 0.0), (3, 1, 3.0), (6, 1, 6.0)]
+    assert tw.simulate(leaf, signal, long, short, spacing=3) == [(0, 1, 0.0), (3, 1, 3.0), (6, 1, 6.0)]
+    assert [bar for bar, _, _ in tw.simulate(leaf, signal, long, short, spacing=1)] == [0, 1, 3, 4, 5, 6]
 
 
 def test_purge_losers_switches_off_only_losing_leaves():
@@ -79,5 +79,19 @@ def test_walk_forward_trades_a_planted_edge_out_of_sample(mode):
 
     assert stats["weeks"] == 8
     assert stats["total_pts"] > 0
-    assert stats["total_pts"] > tw.permutation_totals(result, cfg.hold, runs=20).max()
+    assert stats["total_pts"] > tw.permutation_totals(result, runs=20).max()
     assert (result.trades["entry_time"] >= pd.Timestamp(result.weeks[0])).all()
+
+
+def test_fixed_side_filter_drops_losing_leaves_of_the_every_bar_strategy():
+    cfg = tw.Config(train_weeks=4, min_leaf=100, side="long", every_bar=True)
+    ds = tw.prepare(make_bars(weeks=12, drift=1.5), POINT, cfg)
+    result = tw.walk_forward(ds, cfg)
+    stats = tw.summarize(result)
+
+    tested = np.isin(ds.week, result.weeks) & ds.valid
+    assert stats["unfiltered_trades"] == tested.sum()
+    assert stats["unfiltered_avg_pts"] == pytest.approx(ds.long[tested].mean())
+    assert (result.trades["side"] == 1).all()
+    assert 0 < stats["trades"] < stats["unfiltered_trades"]
+    assert stats["avg_pts"] > stats["unfiltered_avg_pts"]
